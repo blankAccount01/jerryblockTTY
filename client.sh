@@ -4,56 +4,134 @@ DATA="fusion_recipes.json"
 MIN_VOL=1000
 CACHE_TIMING=120
 CACHE_PATH="/tmp/bazzar.json"
+INSTANT_BUY_VOL=0.05 #instant SELL/BUY priaces are based on weighted 2%
 
-#refresh flag
-need_refresh=0
+fetch_data(){
+    #refresh flag
+    local need_refresh=0
+    local force_refresh=$1
 
-if [[ "$1" == "--refresh" ]] || [[ ! -s "$CACHE_PATH" ]]; then
-    need_refresh=1
-else #fix for linux vs mac
-    if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
-        file_mtime=$(stat -c %Y "$CACHE_PATH")
-    else
-        file_mtime=$(stat -f %m "$CACHE_PATH")
-    fi
-
-    now=$(date +%s)
-    if (( now - file_mtime >= CACHE_TIMING )); then
+    if [[ "$force_refresh" == "1" ]] || [[ ! -s "$CACHE_PATH" ]]; then
         need_refresh=1
+    else #fix for linux vs mac
+        if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
+            file_mtime=$(stat -c %Y "$CACHE_PATH")
+        else
+            file_mtime=$(stat -f %m "$CACHE_PATH")
+        fi
+
+        now=$(date +%s)
+        if (( now - file_mtime >= CACHE_TIMING )); then
+            need_refresh=1
+        fi
     fi
-fi
 
-if ((need_refresh == 1)); then #call api
-    echo "Refreshing data" >&2
-    if curl -s -f "https://api.hypixel.net/v2/skyblock/bazaar" | jq -c '{products: (.products | with_entries(select(.key | contains("SHARD"))))}' > "${CACHE_PATH}.tmp" && [[ -s "${CACHE_PATH}.tmp" ]]; then
-        mv "${CACHE_PATH}.tmp" "$CACHE_PATH"
-    else
-     rm -f "${CACHE_PATH}.tmp"
-     echo "Fetching data failed, using old data" >&2
+    if ((need_refresh == 1)); then #call api
+        echo "Refreshing data" >&2
+        if curl -s -f "https://api.hypixel.net/v2/skyblock/bazaar" | jq -c '{products: (.products | with_entries(select(.key | contains("SHARD"))))}' > "${CACHE_PATH}.tmp" && [[ -s "${CACHE_PATH}.tmp" ]]; then
+            mv "${CACHE_PATH}.tmp" "$CACHE_PATH"
+        else
+        rm -f "${CACHE_PATH}.tmp"
+        echo "Fetching data failed, using old data" >&2
+        fi
     fi
-fi
+}
 
-jq -s -r --argjson min_vol "$MIN_VOL" ' 
-    .[0].products as $bz |
-    .[1].shards as $shards |
-    .[1].recipes as $recipes | 
+render_table(){
+    jq -s -r --argjson min_vol "$MIN_VOL" ' 
+        .[0].products as $bz |
+        .[1].shards as $shards |
+        .[1].recipes as $recipes | 
 
-    def numberformat:
-        round | tostring
-        | capture("^(?<sign>-?)(?<digits>[0-9]+)$")
-        | .sign + (
-            .digits
-            | split("")
-            | reverse
+        def numberformat:
+            round | tostring
+            | capture("^(?<sign>-?)(?<digits>[0-9]+)$")
+            | .sign + (
+                .digits
+                | split("")
+                | reverse
 
-            | [range(0; length; 3) as $i | .[$i:$i+3] | join("")]
-            | join(" ")
+                | [range(0; length; 3) as $i | .[$i:$i+3] | join("")]
+                | join(" ")
 
-            | split("") | reverse | join("")
-          );
+                | split("") | reverse | join("")
+            );
 
-    ["OUTPUT", "QTY", "INPUT 1", "INPUT 2", "COST", "REVENUE", "PROFIT"],
-    (
+        ["OUTPUT", "QTY", "INPUT 1", "INPUT 2", "COST", "REVENUE", "PROFIT"],
+        (
+            [
+                $recipes | to_entries[] as $output_stream
+                | ($shards[$output_stream.key]) as $metainfo
+                | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
+                | select(($bzPricing.sellPrice // 0) > 0 and ($bzPricing.sellMovingWeek // 0) >= $min_vol)
+
+                |$output_stream.value | to_entries[] as $yeild_count
+                |($yeild_count.key | tonumber) as $countNum
+                | $yeild_count.value[] as $fusion_pair
+                |select($fusion_pair[0] <= $fusion_pair[1])
+
+                | ($shards[$fusion_pair[0]]) as $shard1
+                | ($shards[$fusion_pair[1]]) as $shard2
+                | ($bz[$shard1.internal_id].quick_status.buyPrice // 0) as $shard1_price
+                | ($bz[$shard2.internal_id].quick_status.buyPrice // 0) as $shard2_price
+
+                | select($shard1_price > 0 and $shard2_price > 0)
+                | (($shard1_price * $shard1.fuse_amount)+ ($shard2_price * $shard2.fuse_amount)) as $cost
+                | ($bzPricing.sellPrice * $countNum) as $moneyIN
+                | ($moneyIN - $cost) as $profit
+
+                | [
+                    $metainfo.name,
+                    $countNum,
+                    "\($shard1.name) x\($shard1.fuse_amount)",
+                    "\($shard2.name) x\($shard2.fuse_amount)",
+
+                    $cost,
+                    $moneyIN,
+                    $profit
+                    
+                ]
+            ]
+            | sort_by(-.[6])[:24][]
+            | .[4:7] |= map(numberformat)
+            
+
+        ) | @tsv
+    ' "$CACHE_PATH" "$DATA" | column -t -s $'\t'
+}
+
+calculate_investment(){
+    read -rp "How much money you got (e.g. 5000000 or 5m): " RAW_INPUT
+
+    FILTEREDNUMBER=$(echo "$RAW_INPUT" | tr '[:upper:]' '[:lower:]' | sed -E 's/k/*1000/g; s/m/*1000000/g; s/b/*1000000000/g')
+    if [[ ! "$FILTEREDNUMBER" =~ ^[0-9.*]+$ ]] || [[ -z "$FILTEREDNUMBER" ]]; then
+        echo "Invalid input :("
+        read -rn 1 -p ""
+        return
+    fi
+
+    BUDGET=$(awk "BEGIN {printf \"%.0f\", $FILTEREDNUMBER}")
+
+    jq -s -r --argjson min_vol "$MIN_VOL" --argjson budget "$BUDGET" --argjson instantbuy "$INSTANT_BUY_VOL" ' 
+        .[0].products as $bz |
+        .[1].shards as $shards |
+        .[1].recipes as $recipes | 
+
+        def numberformat:
+            round | tostring
+            | capture("^(?<sign>-?)(?<digits>[0-9]+)$")
+            | .sign + (
+                .digits
+                | split("")
+                | reverse
+
+                | [range(0; length; 3) as $i | .[$i:$i+3] | join("")]
+                | join(" ")
+
+                | split("") | reverse | join("")
+            );
+
+
         [
             $recipes | to_entries[] as $output_stream
             | ($shards[$output_stream.key]) as $metainfo
@@ -74,23 +152,78 @@ jq -s -r --argjson min_vol "$MIN_VOL" '
             | (($shard1_price * $shard1.fuse_amount)+ ($shard2_price * $shard2.fuse_amount)) as $cost
             | ($bzPricing.sellPrice * $countNum) as $moneyIN
             | ($moneyIN - $cost) as $profit
+            | ($profit * $instantbuy * ($bzPricing.sellVolume // 0)) as $practicalCurrentProfit
 
-            | [
-                $metainfo.name,
-                $countNum,
-                "\($shard1.name) x\($shard1.fuse_amount)",
-                "\($shard2.name) x\($shard2.fuse_amount)",
+            |select($profit >0 and $cost <= $budget)
 
-                $cost,
-                $moneyIN,
-                $profit
-                
-            ]
+            | ($budget / $cost | floor) as $crafts
+            | {
+                name: $metainfo.name,
+                yield_per_craft: $countNum,
+                in1: "\($shard1.name) x\($shard1.fuse_amount * $crafts)",
+                in2: "\($shard2.name) x\($shard2.fuse_amount * $crafts)",
+                unit_profit: $profit,
+                crafts: $crafts,
+                total_items: ($countNum * $crafts),
+                total_profit: ($profit * $crafts),
+                weekly_vol: ($bzPricing.sellMovingWeek // 0),
+                instant_vol: ($bzPricing.sellVolume // 0),
+                practical_profit_ceiling: $practicalCurrentProfit,
+                practical_profit: ([($profit * $crafts), $practicalCurrentProfit] | min)
+            }
         ]
-        | sort_by(-.[6])[:24][]
-        | .[4:7] |= map(numberformat)
-        
+        | sort_by(-.practical_profit)[0] as $best
+        | if $best == null then
+            "None found in this budget"
+        else
+            "Optimal selection is",
+            "Target Output   : \($best.name)",
+            "Fusions Possible: \($best.crafts | numberformat) crafts (\($best.total_items | numberformat) total shards)",
+            "Weekly Volume   : \($best.weekly_vol | numberformat) sold/week (Instant sell vol: \($best.instant_vol | numberformat))",
+            "Shard 1     : \($best.in1)",
+            "Shard 2     : \($best.in2)",
+            "NET PROFIT: \($best.total_profit | numberformat) coins",
+            "PRACTICAL PROFIT: \($best.practical_profit | numberformat) coins"
+        end
+    ' "$CACHE_PATH" "$DATA"
+    echo ""
+    read -rn 1 -p "Press any KEY to return"
 
-    ) | @tsv
-' "$CACHE_PATH" "$DATA" | column -t -s $'\t'
-    
+}
+
+#main code bit
+fetch_data 0
+
+while true; do
+    clear
+    echo "===============================*===========*==============================="
+    echo "                     Hypixel Skyblock Shard TTY client"
+    echo "===============================*===========*==============================="
+
+    render_table
+
+    echo "--------------------------------------------------------------------------"
+    echo "[1] Calculate investment [q] Quit"
+    echo "--------------------------------------------------------------------------"
+
+    read -rn 1 -p "" CHOICE
+    echo ""
+
+    case "$CHOICE" in
+        1)
+            fetch_data 0
+            clear
+            calculate_investment
+            clear
+            ;;
+        q|Q)
+            echo "Bye bye"
+            sleep 1
+            clear
+            exit 0
+            ;;
+        *)
+            fetch_data 0
+            ;;
+    esac
+done
