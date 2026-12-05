@@ -5,6 +5,7 @@ MIN_VOL=1000
 CACHE_TIMING=120
 CACHE_PATH="/tmp/bazzar.json"
 INSTANT_BUY_VOL=0.05 #instant SELL/BUY priaces are based on weighted 2%
+SHORT_LONG_FLAGE="false"
 
 fetch_data(){
     #refresh flag
@@ -112,7 +113,7 @@ calculate_investment(){
 
     BUDGET=$(awk "BEGIN {printf \"%.0f\", $FILTEREDNUMBER}")
 
-    jq -s -r --argjson min_vol "$MIN_VOL" --argjson budget "$BUDGET" --argjson instantbuy "$INSTANT_BUY_VOL" ' 
+    jq -s -r --argjson min_vol "${MIN_VOL:-0}" --argjson budget "${BUDGET:-0}" --argjson instantbuy "${INSTANT_BUY_VOL:-0}" '
         .[0].products as $bz |
         .[1].shards as $shards |
         .[1].recipes as $recipes | 
@@ -131,17 +132,16 @@ calculate_investment(){
                 | split("") | reverse | join("")
             );
 
-
         [
             $recipes | to_entries[] as $output_stream
             | ($shards[$output_stream.key]) as $metainfo
             | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
-            | select(($bzPricing.sellPrice // 0) > 0 and ($bzPricing.sellMovingWeek // 0) >= $min_vol)
+            | select(($bzPricing.sellPrice // 0) > 0 and ($bzPricing.buyMovingWeek // 0) >= $min_vol)
 
-            |$output_stream.value | to_entries[] as $yeild_count
-            |($yeild_count.key | tonumber) as $countNum
+            | $output_stream.value | to_entries[] as $yeild_count
+            | ($yeild_count.key | tonumber) as $countNum
             | $yeild_count.value[] as $fusion_pair
-            |select($fusion_pair[0] <= $fusion_pair[1])
+            | select($fusion_pair[0] <= $fusion_pair[1])
 
             | ($shards[$fusion_pair[0]]) as $shard1
             | ($shards[$fusion_pair[1]]) as $shard2
@@ -149,14 +149,22 @@ calculate_investment(){
             | ($bz[$shard2.internal_id].quick_status.buyPrice // 0) as $shard2_price
 
             | select($shard1_price > 0 and $shard2_price > 0)
-            | (($shard1_price * $shard1.fuse_amount)+ ($shard2_price * $shard2.fuse_amount)) as $cost
-            | ($bzPricing.sellPrice * $countNum) as $moneyIN
+            | (($shard1_price * $shard1.fuse_amount) + ($shard2_price * $shard2.fuse_amount)) as $cost
+            | ($bzPricing.sellPrice * $countNum * 0.9875) as $moneyIN
             | ($moneyIN - $cost) as $profit
-            | ($profit * $instantbuy * ($bzPricing.sellVolume // 0)) as $practicalCurrentProfit
 
-            |select($profit >0 and $cost <= $budget)
+            | select($profit > 0 and $cost <= $budget)
 
-            | ($budget / $cost | floor) as $crafts
+            | (($bzPricing.buyMovingWeek // 0) / 7) as $dailyVol
+
+            | ([($bzPricing.buyVolume // 0), $dailyVol] | min) as $safeVolume
+
+            | ($budget / $cost | floor) as $maxBudgetCrafts
+            | ((($safeVolume * $instantbuy) / $countNum) | floor) as $maxVolCrafts
+            | ([$maxBudgetCrafts, $maxVolCrafts] | min) as $crafts
+
+            | select($crafts >= 1)
+
             | {
                 name: $metainfo.name,
                 yield_per_craft: $countNum,
@@ -164,12 +172,13 @@ calculate_investment(){
                 in2: "\($shard2.name) x\($shard2.fuse_amount * $crafts)",
                 unit_profit: $profit,
                 crafts: $crafts,
+                max_budget_crafts: $maxBudgetCrafts,
                 total_items: ($countNum * $crafts),
-                total_profit: ($profit * $crafts),
-                weekly_vol: ($bzPricing.sellMovingWeek // 0),
-                instant_vol: ($bzPricing.sellVolume // 0),
-                practical_profit_ceiling: $practicalCurrentProfit,
-                practical_profit: ([($profit * $crafts), $practicalCurrentProfit] | min)
+                total_cost: ($cost * $crafts),
+                total_profit: ($profit * $maxBudgetCrafts),
+                practical_profit: ($profit * $crafts),
+                weekly_vol: ($bzPricing.buyMovingWeek // 0),
+                instant_vol: ($bzPricing.buyVolume // 0)
             }
         ]
         | sort_by(-.practical_profit)[0] as $best
@@ -177,13 +186,14 @@ calculate_investment(){
             "None found in this budget"
         else
             "Optimal selection is",
-            "Target Output   : \($best.name)",
-            "Fusions Possible: \($best.crafts | numberformat) crafts (\($best.total_items | numberformat) total shards)",
-            "Weekly Volume   : \($best.weekly_vol | numberformat) sold/week (Instant sell vol: \($best.instant_vol | numberformat))",
-            "Shard 1     : \($best.in1)",
-            "Shard 2     : \($best.in2)",
-            "NET PROFIT: \($best.total_profit | numberformat) coins",
-            "PRACTICAL PROFIT: \($best.practical_profit | numberformat) coins"
+            "Target Output    : \($best.name)",
+            "Practical Crafts : \($best.crafts | numberformat) crafts (\($best.total_items | numberformat) shards) [Budget Max: \($best.max_budget_crafts | numberformat)]",
+            "Weekly Volume    : \($best.weekly_vol | numberformat) instant-sold/week (Active buy orders: \($best.instant_vol | numberformat))",
+            "Shard 1          : \($best.in1)",
+            "Shard 2          : \($best.in2)",
+            "Practical Cost   : \($best.total_cost | numberformat) coins",
+            "NET PROFIT (Max) : \($best.total_profit | numberformat) coins",
+            "PRACTICAL PROFIT : \($best.practical_profit | numberformat) coins" 
         end
     ' "$CACHE_PATH" "$DATA"
     echo ""
