@@ -2,10 +2,11 @@
 
 DATA="fusion_recipes.json"
 MIN_VOL=1000
+MIN_SELLCASH=50000000
 CACHE_TIMING=120
 CACHE_PATH="/tmp/bazzar.json"
 INSTANT_BUY_VOL=0.05 #instant SELL/BUY priaces are based on weighted 2%
-SHORT_LONG_FLAGE="false"
+SHORT_LONG_FLAGE="short"
 
 fetch_data(){
     #refresh flag
@@ -38,11 +39,15 @@ fetch_data(){
     fi
 }
 
+
 render_table(){
-    jq -s -r --argjson min_vol "$MIN_VOL" ' 
+    jq -s -r \
+        --argjson min_vol "$MIN_VOL" \
+        --arg short_long "$SHORT_LONG_FLAGE" '
+
         .[0].products as $bz |
         .[1].shards as $shards |
-        .[1].recipes as $recipes | 
+        .[1].recipes as $recipes |
 
         def numberformat:
             round | tostring
@@ -51,12 +56,27 @@ render_table(){
                 .digits
                 | split("")
                 | reverse
-
                 | [range(0; length; 3) as $i | .[$i:$i+3] | join("")]
                 | join(" ")
-
                 | split("") | reverse | join("")
             );
+
+        def input_price($item):
+            ($item.buyPrice // 0);
+
+        def output_price($item):
+            if $short_long == "short" then
+                ($item.sellPrice // 0)
+            else
+                ($item.buyPrice // 0)
+            end;
+
+        def output_volume($item):
+            if $short_long == "short" then
+                ($item.buyMovingWeek // 0)
+            else
+                ($item.sellMovingWeek // 0)
+            end;
 
         ["OUTPUT", "QTY", "INPUT 1", "INPUT 2", "COST", "REVENUE", "PROFIT"],
         (
@@ -64,21 +84,38 @@ render_table(){
                 $recipes | to_entries[] as $output_stream
                 | ($shards[$output_stream.key]) as $metainfo
                 | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
-                | select(($bzPricing.sellPrice // 0) > 0 and ($bzPricing.sellMovingWeek // 0) >= $min_vol)
 
-                |$output_stream.value | to_entries[] as $yeild_count
-                |($yeild_count.key | tonumber) as $countNum
+                # Check output price and historical volume
+                | select(
+                    output_price($bzPricing) > 0
+                    and output_volume($bzPricing) >= $min_vol
+                )
+
+                | $output_stream.value | to_entries[] as $yeild_count
+                | ($yeild_count.key | tonumber) as $countNum
                 | $yeild_count.value[] as $fusion_pair
-                |select($fusion_pair[0] <= $fusion_pair[1])
+
+                | select($fusion_pair[0] <= $fusion_pair[1])
 
                 | ($shards[$fusion_pair[0]]) as $shard1
                 | ($shards[$fusion_pair[1]]) as $shard2
-                | ($bz[$shard1.internal_id].quick_status.buyPrice // 0) as $shard1_price
-                | ($bz[$shard2.internal_id].quick_status.buyPrice // 0) as $shard2_price
+
+                # Ingredient instant-buy prices
+                | input_price($bz[$shard1.internal_id].quick_status) as $shard1_price
+                | input_price($bz[$shard2.internal_id].quick_status) as $shard2_price
 
                 | select($shard1_price > 0 and $shard2_price > 0)
-                | (($shard1_price * $shard1.fuse_amount)+ ($shard2_price * $shard2.fuse_amount)) as $cost
-                | ($bzPricing.sellPrice * $countNum) as $moneyIN
+
+                # Total ingredient cost
+                | (
+                    ($shard1_price * $shard1.fuse_amount)
+                    + ($shard2_price * $shard2.fuse_amount)
+                  ) as $cost
+
+                # Total output revenue
+                | (output_price($bzPricing) * $countNum) as $moneyIN
+
+                # Gross profit
                 | ($moneyIN - $cost) as $profit
 
                 | [
@@ -86,18 +123,15 @@ render_table(){
                     $countNum,
                     "\($shard1.name) x\($shard1.fuse_amount)",
                     "\($shard2.name) x\($shard2.fuse_amount)",
-
                     $cost,
                     $moneyIN,
                     $profit
-                    
                 ]
             ]
             | sort_by(-.[6])[:24][]
             | .[4:7] |= map(numberformat)
-            
-
-        ) | @tsv
+        )
+        | @tsv
     ' "$CACHE_PATH" "$DATA" | column -t -s $'\t'
 }
 
@@ -113,10 +147,10 @@ calculate_investment(){
 
     BUDGET=$(awk "BEGIN {printf \"%.0f\", $FILTEREDNUMBER}")
 
-    jq -s -r --argjson min_vol "${MIN_VOL:-0}" --argjson budget "${BUDGET:-0}" --argjson instantbuy "${INSTANT_BUY_VOL:-0}" '
+    jq -s -r --argjson min_vol "${MIN_VOL:-0}" --argjson budget "${BUDGET:-0}" --argjson instantbuy "${INSTANT_BUY_VOL:-0}"  --arg short_long "$SHORT_LONG_FLAGE" --argjson min_sell_cash "$MIN_SELLCASH" '
         .[0].products as $bz |
         .[1].shards as $shards |
-        .[1].recipes as $recipes | 
+        .[1].recipes as $recipes |
 
         def numberformat:
             round | tostring
@@ -125,18 +159,34 @@ calculate_investment(){
                 .digits
                 | split("")
                 | reverse
-
                 | [range(0; length; 3) as $i | .[$i:$i+3] | join("")]
                 | join(" ")
-
                 | split("") | reverse | join("")
             );
+
+        # Ingredients are always bought instantly
+        def input_price($item):
+            ($item.buyPrice // 0);
+
+        def output_price($item):
+            if $short_long == "short" then
+                ($item.sellPrice // 0)
+            else
+                ($item.buyPrice // 0)
+            end;
+
+        def output_volume($item):
+            if $short_long == "short" then
+                ($item.buyMovingWeek // 0)
+            else
+                ($item.sellMovingWeek // 0)
+            end;
 
         [
             $recipes | to_entries[] as $output_stream
             | ($shards[$output_stream.key]) as $metainfo
             | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
-            | select(($bzPricing.sellPrice // 0) > 0 and ($bzPricing.buyMovingWeek // 0) >= $min_vol)
+            | select(output_price($bzPricing) > 0 and output_volume($bzPricing) >= $min_vol and ($short_long != "long" or (($bzPricing.sellVolume // 0) * ($bzPricing.buyPrice // 0)) >= $min_sell_cash))
 
             | $output_stream.value | to_entries[] as $yeild_count
             | ($yeild_count.key | tonumber) as $countNum
@@ -145,17 +195,17 @@ calculate_investment(){
 
             | ($shards[$fusion_pair[0]]) as $shard1
             | ($shards[$fusion_pair[1]]) as $shard2
-            | ($bz[$shard1.internal_id].quick_status.buyPrice // 0) as $shard1_price
-            | ($bz[$shard2.internal_id].quick_status.buyPrice // 0) as $shard2_price
+            | input_price($bz[$shard1.internal_id].quick_status) as $shard1_price
+            | input_price($bz[$shard2.internal_id].quick_status) as $shard2_price
 
             | select($shard1_price > 0 and $shard2_price > 0)
             | (($shard1_price * $shard1.fuse_amount) + ($shard2_price * $shard2.fuse_amount)) as $cost
-            | ($bzPricing.sellPrice * $countNum * 0.9875) as $moneyIN
+            | (output_price($bzPricing) * $countNum * 0.9875) as $moneyIN
             | ($moneyIN - $cost) as $profit
 
             | select($profit > 0 and $cost <= $budget)
 
-            | (($bzPricing.buyMovingWeek // 0) / 7) as $dailyVol
+            | (output_volume($bzPricing) / 7) as $dailyVol
 
             | ([($bzPricing.buyVolume // 0), $dailyVol] | min) as $safeVolume
 
@@ -177,7 +227,7 @@ calculate_investment(){
                 total_cost: ($cost * $crafts),
                 total_profit: ($profit * $maxBudgetCrafts),
                 practical_profit: ($profit * $crafts),
-                weekly_vol: ($bzPricing.buyMovingWeek // 0),
+                weekly_vol: output_volume($bzPricing),
                 instant_vol: ($bzPricing.buyVolume // 0)
             }
         ]
@@ -186,19 +236,21 @@ calculate_investment(){
             "None found in this budget"
         else
             "Optimal selection is",
+            "Strategy         : \($short_long)",
             "Target Output    : \($best.name)",
             "Practical Crafts : \($best.crafts | numberformat) crafts (\($best.total_items | numberformat) shards) [Budget Max: \($best.max_budget_crafts | numberformat)]",
-            "Weekly Volume    : \($best.weekly_vol | numberformat) instant-sold/week (Active buy orders: \($best.instant_vol | numberformat))",
+            "Weekly Volume    : \($best.weekly_vol | numberformat) transactions/week",
+            "Active Buy Orders: \($best.instant_vol | numberformat)",
             "Shard 1          : \($best.in1)",
             "Shard 2          : \($best.in2)",
             "Practical Cost   : \($best.total_cost | numberformat) coins",
             "NET PROFIT (Max) : \($best.total_profit | numberformat) coins",
-            "PRACTICAL PROFIT : \($best.practical_profit | numberformat) coins" 
+            "PRACTICAL PROFIT : \($best.practical_profit | numberformat) coins"
         end
     ' "$CACHE_PATH" "$DATA"
+
     echo ""
     read -rn 1 -p "Press any KEY to return"
-
 }
 
 #main code bit
@@ -207,13 +259,13 @@ fetch_data 0
 while true; do
     clear
     echo "===============================*===========*==============================="
-    echo "                     Hypixel Skyblock Shard TTY client"
+    echo "                     Hypixel Skyblock Shard TTY client ($SHORT_LONG_FLAGE)"
     echo "===============================*===========*==============================="
 
     render_table
 
     echo "--------------------------------------------------------------------------"
-    echo "[1] Calculate investment [q] Quit"
+    echo "[1] Calculate investment [2] Short/Long Mode [q] Quit"
     echo "--------------------------------------------------------------------------"
 
     read -rn 1 -p "" CHOICE
@@ -225,7 +277,16 @@ while true; do
             clear
             calculate_investment
             clear
+           ;;
+        2)
+            if [[ "$SHORT_LONG_FLAGE" == "short" ]]; then
+                SHORT_LONG_FLAGE="long"
+            else 
+                SHORT_LONG_FLAGE="short"
+            fi
+            clear
             ;;
+
         q|Q)
             echo "Bye bye"
             sleep 1
