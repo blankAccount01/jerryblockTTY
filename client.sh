@@ -13,6 +13,10 @@ DATA_MODE="file"
 BAZAAR_DATA=""
 RECIPE_DATA=""
 
+curl(){
+    command curl --connect-timeout 2 --max-time 2 "$@"
+}
+
 check_storage(){
     local test_file
 
