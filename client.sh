@@ -18,7 +18,7 @@ fetch_data(){
     else #fix for linux vs mac
         if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
             file_mtime=$(stat -c %Y "$CACHE_PATH")
-        else
+        else 
             file_mtime=$(stat -f %m "$CACHE_PATH")
         fi
 
@@ -77,7 +77,7 @@ render_table(){
             else
                 ($item.sellMovingWeek // 0)
             end;
-
+ 
         ["OUTPUT", "QTY", "INPUT 1", "INPUT 2", "COST", "REVENUE", "PROFIT"],
         (
             [
@@ -253,20 +253,78 @@ calculate_investment(){
     read -rn 1 -p "Press any KEY to return"
 }
 
+generate_recipes(){
+    local url="https://raw.githubusercontent.com/Campionnn/SkyShards-Parser/refs/heads/master/dist/fusion-data.json"
+    local tmp_file=""
+    local output_file=""
+
+    safe_cleanup(){
+        if [[ -n "$tmp_file" && -f "$tmp_file" ]]; then
+            rm -f -- "$tmp_file"
+        fi
+
+        if [[ -n "$output_file" && -f "$output_file" ]]; then
+            rm -f -- "$output_file"
+        fi
+    }
+
+    tmp_file=$(mktemp) || {
+        echo "Failed to create temp file" >&2
+        return 1
+    }
+
+    output_file=$(mktemp "./fusion_recipes.json.XXXXXX") || {
+        echo "Failed to create temporary output file" >&2
+        safe_cleanup
+        return 1
+    }
+
+    echo "Downloading SkyShards data"
+
+    if ! curl -fsSL "$url" -o "$tmp_file"; then
+        echo "Failed to download" >&2
+        safe_cleanup
+        return 1
+    fi
+
+    if ! jq empty "$tmp_file" >/dev/null 2>&1; then
+        echo "Invalid JSON" >&2
+        safe_cleanup
+        return 1
+    fi
+
+    if ! jq '.' "$tmp_file" > "$output_file"; then
+        echo "Couldn' process"
+        safe_cleanup
+        return 1
+    fi
+
+    if ! mv -f -- "$output_file" fusion_recipes.json; then
+        echo "Failed to replace fusion_recipes.json" >&2
+        safe_cleanup
+        return 1
+    fi
+
+    output_file=""
+
+    safe_cleanup
+
+    echo "Generated fusion_recipes.json"
+}
 #main code bit
 fetch_data 0
 
 while true; do
     clear
-    echo "===============================*===========*==============================="
+    echo "===============================*=====================*==============================="
     echo "                     Hypixel Skyblock Shard TTY client ($SHORT_LONG_FLAGE)"
-    echo "===============================*===========*==============================="
+    echo "===============================*=====================*==============================="
 
     render_table
 
-    echo "--------------------------------------------------------------------------"
-    echo "[1] Calculate investment [2] Short/Long Mode [q] Quit"
-    echo "--------------------------------------------------------------------------"
+    echo "-------------------------------------------------------------------------------------"
+    echo "[1] Calculate investment [2] Short/Long Mode [3] Refresh recipes [h] Help [q] Quit"
+    echo "-------------------------------------------------------------------------------------"
 
     read -rn 1 -p "" CHOICE
     echo ""
@@ -286,7 +344,20 @@ while true; do
             fi
             clear
             ;;
+        3)
+            clear
+            generate_recipes || exit 1
+            ;;
+        h|H)
+            clear
+            echo "jerryblockTTY Guide"
+            echo "-------------------------------------------------------------------------------------"
+            echo "Use the investement tool [1] to find the optimal fusion based on profit, weekly volume and current offers for a given budget."
+            echo "Use [2] to change between short (instant buy and instant sell) and long (instant buy and sell offer)."
+            echo ""
 
+            read -rn 1 -p "Press any KEY to return"
+            ;;
         q|Q)
             echo "Bye bye"
             sleep 1
