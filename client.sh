@@ -41,9 +41,7 @@ fetch_data(){
 
 
 render_table(){
-    jq -s -r \
-        --argjson min_vol "$MIN_VOL" \
-        --arg short_long "$SHORT_LONG_FLAGE" '
+    jq -s -r --argjson min_vol "$MIN_VOL" --arg short_long "$SHORT_LONG_FLAGE" '
 
         .[0].products as $bz |
         .[1].shards as $shards |
@@ -85,7 +83,6 @@ render_table(){
                 | ($shards[$output_stream.key]) as $metainfo
                 | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
 
-                # Check output price and historical volume
                 | select(
                     output_price($bzPricing) > 0
                     and output_volume($bzPricing) >= $min_vol
@@ -100,22 +97,18 @@ render_table(){
                 | ($shards[$fusion_pair[0]]) as $shard1
                 | ($shards[$fusion_pair[1]]) as $shard2
 
-                # Ingredient instant-buy prices
                 | input_price($bz[$shard1.internal_id].quick_status) as $shard1_price
                 | input_price($bz[$shard2.internal_id].quick_status) as $shard2_price
 
                 | select($shard1_price > 0 and $shard2_price > 0)
 
-                # Total ingredient cost
                 | (
                     ($shard1_price * $shard1.fuse_amount)
                     + ($shard2_price * $shard2.fuse_amount)
                   ) as $cost
 
-                # Total output revenue
                 | (output_price($bzPricing) * $countNum) as $moneyIN
 
-                # Gross profit
                 | ($moneyIN - $cost) as $profit
 
                 | [
@@ -164,7 +157,6 @@ calculate_investment(){
                 | split("") | reverse | join("")
             );
 
-        # Ingredients are always bought instantly
         def input_price($item):
             ($item.buyPrice // 0);
 
