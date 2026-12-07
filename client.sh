@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-
+set -o pipefail
 DATA="fusion_recipes.json"
 MIN_VOL=1000
 MIN_SELLCASH=50000000
@@ -7,41 +7,216 @@ CACHE_TIMING=120
 CACHE_PATH="/tmp/bazzar.json"
 INSTANT_BUY_VOL=0.05 #instant SELL/BUY priaces are based on weighted 2%
 SHORT_LONG_FLAGE="short"
+BAZAAR_FETCH_TIME=0
+
+DATA_MODE="file"
+BAZAAR_DATA=""
+RECIPE_DATA=""
+
+check_storage(){
+    local test_file
+
+    if [[ -e "$CACHE_PATH" && ! -r "$CACHE_PATH" ]]; then
+        echo "Cannot read Bazaar cache. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    fi
+
+    if [[ -e "$DATA" && ! -r "$DATA" ]]; then
+        echo "Cannot read recipe file. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    fi
+
+    if [[ -s "$CACHE_PATH" ]] && ! jq -e '
+        .products | type == "object"
+    ' "$CACHE_PATH" >/dev/null 2>&1; then
+        echo "Invalid Bazaar cache. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    fi
+
+    if [[ -s "$DATA" ]] && ! jq -e '
+        (.shards | type == "object") and
+        (.recipes | type == "object")
+    ' "$DATA" >/dev/null 2>&1; then
+        echo "Invalid recipe file. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    fi
+
+    test_file=$(mktemp "${CACHE_PATH}.XXXXXX" 2>/dev/null) || {
+        echo "Cannot create Bazaar temporary files. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    }
+
+    rm -f -- "$test_file"
+
+    test_file=$(mktemp "./${DATA}.XXXXXX" 2>/dev/null) || {
+        echo "Cannot create recipe temporary files. Using memory mode." >&2
+        DATA_MODE="memory"
+        return 1
+    }
+
+    rm -f -- "$test_file"
+
+    DATA_MODE="file"
+    return 0
+}
+
+load_memory_data(){
+    if [[ -r "$CACHE_PATH" ]]; then
+        if jq -e '.products | type == "object"' "$CACHE_PATH" >/dev/null 2>&1; then
+            BAZAAR_DATA=$(jq -c '.' "$CACHE_PATH")
+
+            if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
+                BAZAAR_FETCH_TIME=$(stat -c %Y "$CACHE_PATH")
+            else
+                BAZAAR_FETCH_TIME=$(stat -f %m "$CACHE_PATH")
+            fi
+        fi
+    fi
+
+    if [[ -r "$DATA" ]]; then
+        if jq -e '
+            (.shards | type == "object") and
+            (.recipes | type == "object")
+        ' "$DATA" >/dev/null 2>&1; then
+            RECIPE_DATA=$(jq -c '.' "$DATA")
+        fi
+    fi
+}
+
+jq_data(){
+    if [[ "$DATA_MODE" == "file" ]]; then
+        jq "$@" "$CACHE_PATH" "$DATA"
+    else
+        jq "$@" \
+            <(printf '%s\n' "$BAZAAR_DATA") \
+            <(printf '%s\n' "$RECIPE_DATA")
+    fi
+}
 
 fetch_data(){
-    #refresh flag
     local need_refresh=0
     local force_refresh=$1
+    local response
+    local new_data
+    local now
+    local file_mtime
 
-    if [[ "$force_refresh" == "1" ]] || [[ ! -s "$CACHE_PATH" ]]; then
+    if [[ "$DATA_MODE" == "memory" ]]; then
+        now=$(date +%s)
+
+        if [[ "$force_refresh" == "1" ]] ||
+           [[ -z "$BAZAAR_DATA" ]] ||
+           (( now - BAZAAR_FETCH_TIME >= CACHE_TIMING )); then
+            need_refresh=1
+        fi
+
+    elif [[ "$force_refresh" == "1" ]] || [[ ! -s "$CACHE_PATH" ]]; then
         need_refresh=1
-    else #fix for linux vs mac
+    else
         if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
-            file_mtime=$(stat -c %Y "$CACHE_PATH")
-        else 
+            file_mtime=$(stat -c %Y "$CACHE_PATH") #fix for mac vs linux
+        else
             file_mtime=$(stat -f %m "$CACHE_PATH")
         fi
 
         now=$(date +%s)
+
         if (( now - file_mtime >= CACHE_TIMING )); then
             need_refresh=1
         fi
     fi
 
-    if ((need_refresh == 1)); then #call api
+    if (( need_refresh == 1 )); then #fetch data
         echo "Refreshing data" >&2
-        if curl -s -f "https://api.hypixel.net/v2/skyblock/bazaar" | jq -c '{products: (.products | with_entries(select(.key | contains("SHARD"))))}' > "${CACHE_PATH}.tmp" && [[ -s "${CACHE_PATH}.tmp" ]]; then
-            mv "${CACHE_PATH}.tmp" "$CACHE_PATH"
-        else
-        rm -f "${CACHE_PATH}.tmp"
-        echo "Fetching data failed, using old data" >&2
+
+        if [[ "$DATA_MODE" == "file" ]]; then
+            if curl -fsSL "https://api.hypixel.net/v2/skyblock/bazaar" |
+                jq -ce '
+                    if (.products | type) == "object" then
+                        {
+                            products: (
+                                .products |
+                                with_entries(select(.key | contains("SHARD")))
+                            )
+                        }
+                    else
+                        error("Invalid Bazaar data")
+                    end
+                ' > "${CACHE_PATH}.tmp" &&
+                [[ -s "${CACHE_PATH}.tmp" ]]; then
+
+                if mv "${CACHE_PATH}.tmp" "$CACHE_PATH"; then
+                    return 0
+                fi
+
+                echo "Cannot replace cache. Switching to memory mode." >&2
+                rm -f -- "${CACHE_PATH}.tmp"
+
+                if [[ -r "$CACHE_PATH" ]] &&
+                   jq -e '.products | type == "object"' "$CACHE_PATH" >/dev/null 2>&1; then
+                    BAZAAR_DATA=$(jq -c '.' "$CACHE_PATH")
+
+                    if stat -c %Y "$CACHE_PATH" >/dev/null 2>&1; then
+                        BAZAAR_FETCH_TIME=$(stat -c %Y "$CACHE_PATH")
+                    else
+                        BAZAAR_FETCH_TIME=$(stat -f %m "$CACHE_PATH")
+                    fi
+                fi
+
+                DATA_MODE="memory"
+            else
+                rm -f -- "${CACHE_PATH}.tmp"
+                echo "Fetching data failed, using old data" >&2
+
+                if [[ -s "$CACHE_PATH" ]] &&
+                   jq -e '.products | type == "object"' "$CACHE_PATH" >/dev/null 2>&1; then
+                    return 0
+                fi
+
+                return 1
+            fi
         fi
     fi
+
+    if [[ "$DATA_MODE" == "memory" && "$need_refresh" == "1" ]]; then
+        if ! response=$(curl -fsSL "https://api.hypixel.net/v2/skyblock/bazaar"); then
+            echo "Fetching data failed, using old data" >&2
+            [[ -n "$BAZAAR_DATA" ]] && return 0
+            return 1
+        fi
+
+        if ! new_data=$(jq -ce '
+            if (.products | type) == "object" then
+                {
+                    products: (
+                        .products |
+                        with_entries(select(.key | contains("SHARD")))
+                    )
+                }
+            else
+                error("Invalid Bazaar data")
+            end
+        ' <<< "$response"); then
+            echo "Invalid Bazaar data. Using old data." >&2
+            [[ -n "$BAZAAR_DATA" ]] && return 0
+            return 1
+        fi
+
+        BAZAAR_DATA="$new_data"
+        BAZAAR_FETCH_TIME=$(date +%s)
+    fi
+
+    return 0
 }
 
 
 render_table(){
-    jq -s -r --argjson min_vol "$MIN_VOL" --arg short_long "$SHORT_LONG_FLAGE" '
+    jq_data -s -r --argjson min_vol "$MIN_VOL" --arg short_long "$SHORT_LONG_FLAGE" '
 
         .[0].products as $bz |
         .[1].shards as $shards |
@@ -81,6 +256,7 @@ render_table(){
             [
                 $recipes | to_entries[] as $output_stream
                 | ($shards[$output_stream.key]) as $metainfo
+                | select($metainfo != null and $metainfo.internal_id != null)
                 | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
 
                 | select(
@@ -125,7 +301,7 @@ render_table(){
             | .[4:7] |= map(numberformat)
         )
         | @tsv
-    ' "$CACHE_PATH" "$DATA" | column -t -s $'\t'
+    ' | column -t -s $'\t'
 }
 
 calculate_investment(){
@@ -140,7 +316,7 @@ calculate_investment(){
 
     BUDGET=$(awk "BEGIN {printf \"%.0f\", $FILTEREDNUMBER}")
 
-    jq -s -r --argjson min_vol "${MIN_VOL:-0}" --argjson budget "${BUDGET:-0}" --argjson instantbuy "${INSTANT_BUY_VOL:-0}"  --arg short_long "$SHORT_LONG_FLAGE" --argjson min_sell_cash "$MIN_SELLCASH" '
+    jq_data -s -r --argjson min_vol "${MIN_VOL:-0}" --argjson budget "${BUDGET:-0}" --argjson instantbuy "${INSTANT_BUY_VOL:-0}"  --arg short_long "$SHORT_LONG_FLAGE" --argjson min_sell_cash "$MIN_SELLCASH" '
         .[0].products as $bz |
         .[1].shards as $shards |
         .[1].recipes as $recipes |
@@ -177,6 +353,7 @@ calculate_investment(){
         [
             $recipes | to_entries[] as $output_stream
             | ($shards[$output_stream.key]) as $metainfo
+            | select($metainfo != null and $metainfo.internal_id != null)
             | ($bz[$metainfo.internal_id].quick_status) as $bzPricing
             | select(output_price($bzPricing) > 0 and output_volume($bzPricing) >= $min_vol and ($short_long != "long" or (($bzPricing.sellVolume // 0) * ($bzPricing.buyPrice // 0)) >= $min_sell_cash))
 
@@ -239,7 +416,7 @@ calculate_investment(){
             "NET PROFIT (Max) : \($best.total_profit | numberformat) coins",
             "PRACTICAL PROFIT : \($best.practical_profit | numberformat) coins"
         end
-    ' "$CACHE_PATH" "$DATA"
+    '
 
     echo ""
     read -rn 1 -p "Press any KEY to return"
@@ -249,6 +426,34 @@ generate_recipes(){
     local url="https://raw.githubusercontent.com/Campionnn/SkyShards-Parser/refs/heads/master/dist/fusion-data.json"
     local tmp_file=""
     local output_file=""
+    local response=""
+    local new_data=""
+
+    if [[ "$DATA_MODE" == "memory" ]]; then
+        echo "Downloading SkyShards data"
+
+        if ! response=$(curl -fsSL "$url"); then
+            echo "Failed to download" >&2
+            [[ -n "$RECIPE_DATA" ]] && return 0
+            return 1
+        fi
+
+        if ! new_data=$(jq -ce '
+            if (
+                (.shards | type == "object") and
+                (.recipes | type == "object")
+            ) then . else error("Invalid JSON") end
+        ' <<< "$response"); then
+            echo "Invalid recipe data" >&2
+            [[ -n "$RECIPE_DATA" ]] && return 0
+            return 1
+        fi
+
+        RECIPE_DATA="$new_data"
+
+        echo "Generated recipes in memory"
+        return 0
+    fi
 
     safe_cleanup(){
         if [[ -n "$tmp_file" && -f "$tmp_file" ]]; then
@@ -261,14 +466,18 @@ generate_recipes(){
     }
 
     tmp_file=$(mktemp) || {
-        echo "Failed to create temp file" >&2
-        return 1
+        echo "Cannot create temporary file. Switching to memory mode." >&2
+        DATA_MODE="memory"
+        generate_recipes
+        return $?
     }
 
-    output_file=$(mktemp "./fusion_recipes.json.XXXXXX") || {
-        echo "Failed to create temporary output file" >&2
+    output_file=$(mktemp "./${DATA}.XXXXXX") || {
+        echo "Cannot create output file. Switching to memory mode." >&2
         safe_cleanup
-        return 1
+        DATA_MODE="memory"
+        generate_recipes
+        return $?
     }
 
     echo "Downloading SkyShards data"
@@ -279,32 +488,56 @@ generate_recipes(){
         return 1
     fi
 
-    if ! jq empty "$tmp_file" >/dev/null 2>&1; then
-        echo "Invalid JSON" >&2
+    if ! jq -e '
+        (.shards | type == "object") and
+        (.recipes | type == "object")
+    ' "$tmp_file" >/dev/null 2>&1; then
+        echo "Invalid recipe data" >&2
         safe_cleanup
         return 1
     fi
 
-    if ! jq '.' "$tmp_file" > "$output_file"; then
-        echo "Couldn' process"
+    if ! jq -c '.' "$tmp_file" > "$output_file"; then
+        echo "Could not process recipe data" >&2
         safe_cleanup
         return 1
     fi
 
-    if ! mv -f -- "$output_file" fusion_recipes.json; then
-        echo "Failed to replace fusion_recipes.json" >&2
+    if ! mv -f -- "$output_file" "$DATA"; then
+        echo "Failed to replace fusion_recipes.json. Switching to memory mode." >&2
+
+        RECIPE_DATA=$(jq -c '.' "$tmp_file")
         safe_cleanup
+
+        if [[ -n "$RECIPE_DATA" ]]; then
+            DATA_MODE="memory"
+            return 0
+        fi
+
         return 1
     fi
+
+    RECIPE_DATA=$(jq -c '.' "$tmp_file")
 
     output_file=""
 
     safe_cleanup
 
     echo "Generated fusion_recipes.json"
+    return 0
 }
 #main code bit
-fetch_data 0
+check_storage || DATA_MODE="memory"
+load_memory_data
+fetch_data 0 || {
+    echo "Could not load Bazaar data."
+    exit 1
+}
+if [[ "$DATA_MODE" == "memory" && -z "$RECIPE_DATA" ]]; then
+    generate_recipes || exit 1
+elif [[ "$DATA_MODE" == "file" && ! -s "$DATA" ]]; then
+    generate_recipes || exit 1
+fi
 
 while true; do
     clear
