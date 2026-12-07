@@ -4,7 +4,7 @@ DATA="fusion_recipes.json"
 MIN_VOL=1000
 MIN_SELLCASH=50000000
 CACHE_TIMING=120
-CACHE_PATH="/tmp/bazzar.json"
+CACHE_PATH="./bazzar.json"
 INSTANT_BUY_VOL=0.05 #instant SELL/BUY priaces are based on weighted 2%
 SHORT_LONG_FLAGE="short"
 BAZAAR_FETCH_TIME=0
@@ -45,11 +45,11 @@ check_storage(){
         return 1
     fi
 
-    test_file=$(mktemp "${CACHE_PATH}.XXXXXX" 2>/dev/null) || {
-        echo "Cannot create Bazaar temporary files. Using memory mode." >&2
-        DATA_MODE="memory"
-        return 1
-    }
+    test_file=$(mktemp "$(dirname "$CACHE_PATH")/.bazzar_test.XXXXXX" 2>/dev/null) || {
+         echo "Cannot create Bazaar temporary files. Using memory mode." >&2
+         DATA_MODE="memory"
+         return 1
+     }
 
     rm -f -- "$test_file"
 
