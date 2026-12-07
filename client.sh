@@ -14,7 +14,7 @@ BAZAAR_DATA=""
 RECIPE_DATA=""
 
 curl(){
-    command curl --connect-timeout 2 --max-time 2 "$@"
+    command curl --connect-timeout 1 --max-time 1 "$@"
 }
 
 check_storage(){
@@ -436,7 +436,7 @@ generate_recipes(){
     if [[ "$DATA_MODE" == "memory" ]]; then
         echo "Downloading SkyShards data"
 
-        if ! response=$(curl -fsSL "$url"); then
+        if ! curl -fsSL "$url"; then
             echo "Failed to download" >&2
             [[ -n "$RECIPE_DATA" ]] && return 0
             return 1
@@ -560,7 +560,6 @@ while true; do
 
     case "$CHOICE" in
         1)
-            fetch_data 0
             clear
             calculate_investment
             clear
@@ -575,7 +574,8 @@ while true; do
             ;;
         3)
             clear
-            generate_recipes || exit 1
+            generate_recipes
+            read -rn 1 -p "Press any KEY to return"
             ;;
         h|H)
             clear
